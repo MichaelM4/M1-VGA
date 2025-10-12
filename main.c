@@ -17,6 +17,10 @@
 
 uint8_t text_color = LIGHT_PINK;
 
+#define NUM_ROWS 16
+#define NUM_COLS 64
+uint8_t g_byVideoBuffer[NUM_ROWS*NUM_COLS];
+
 ///////////////////////////////////////////////////////////////////////////////
 // API documentions is located at
 // https://raspberrypi.github.io/pico-sdk-doxygen/
@@ -128,6 +132,18 @@ void ServiceSPI(void)
 
     int x = in_buf[1];
     int y = in_buf[2];
+
+    if ((x >= NUM_COLS) || (y >= NUM_ROWS))
+    {
+        return;
+    }
+
+    if (memcmp(g_byVideoBuffer+y*NUM_COLS+x, in_buf+3, 8) == 0)
+    {
+        return;
+    }
+
+    memcpy(g_byVideoBuffer+y*NUM_COLS+x, in_buf+3, 8);
 
     in_buf[11] = 0;
 
