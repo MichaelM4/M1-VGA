@@ -672,7 +672,7 @@ void drawCharBig(short x, short y, unsigned char c, char color, char bg)
 
     for (i = 0; i < 15; i++)
     {
-        line = pgm_read_byte(bigFont + ((int)c * 16) + i);
+        line = bigFont[((int)c * 16) + i];
 
         for (j = 0; j < 8; j++)
         {

@@ -150,7 +150,7 @@ void ServiceSPI(void)
     setTextSize(1);
     setTextColorBig(text_color, BLACK);
 
-    int font = 1;
+    int font = 0;
 
     if (font == 1)
     {
@@ -169,6 +169,7 @@ int main()
 {
     stdio_init_all();
 
+    memset(g_byVideoBuffer, 0, sizeof(g_byVideoBuffer));
     InitGPIO();
     InitVars();
     initVGA();
