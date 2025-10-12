@@ -9,13 +9,13 @@
 #include "hardware/regs/intctrl.h"
 #include "hardware/clocks.h"
 #include "hardware/structs/systick.h"
+#include "hardware/spi.h"
 
 #include "defines.h"
-#include "sd_core.h"
-#include "fdc.h"
 #include "system.h"
-#include "cli.h"
-#include "memory.h"
+#include "vga16_graphics.h"
+
+uint8_t text_color = LIGHT_PINK;
 
 ///////////////////////////////////////////////////////////////////////////////
 // API documentions is located at
@@ -39,140 +39,113 @@
 ///////////////////////////////////////////////////////////////////////////////
 // GPIO NET        IN   OUT
 //-----------------------------------------------------------------------------
-// 0	INT         	 * (drives a transistor to pull the Z80 Interrupt line low)
-// 1    WAIT             * (drives a transistor to pull the Z80 Wait line low)
-// 2    CLK_SCLK         * (SD-Card)
-// 3    CMD_MOSI         * (SD-Card)
+// 0	
+// 1    
+// 2    CLK_SCLK    *      (Floppy80)
+// 3    CMD_MOSI    *      (Floppy80)
 //
-// 4    DAT0_MISO   *      (SD-Card)
-// 5    DAT3_CS          * (SD-Card)
-// 6    CD               * (SD-Card, Card Detect)
-// 7    ADDRL_OE         * (Enable the low (A0-A7) byte address buffer for reading)
+// 4    DAT0_MISO        * (Floppy80)
+// 5    DAT3_CS     *      (Floppy80)
+// 6    
+// 7    
 //
-// 8    DATAB_OE         * (Enable the data bus for reading)
-// 9    IN          *      (Z80 bus for port I/O, input)
-// 10   ADDRH_OE         * (Enable the high (A8-A15) byte address buffer for reading)
-// 11   RD          *      (Z80 bus for memory read)
+// 8    
+// 9    
+// 10   
+// 11   
 //
-// 12   WR          *      (Z80 bus for memory write)
-// 13   OUT         *      (Z80 bus for port I/O, output)
-// 14   LED              * (active low enable for the activity LED)
-// 15   INT              * (drives a transistor to pull the Z80 interrupt line low)
+// 12   
+// 13   
+// 14   CLK         *      PS/2 CLK
+// 15   DATA        *      PS/2 data in
 //
-// 16   D0          *    * (bit 0 of the data bus to read A0-A7, A8-A15 and D0-D7, and wite D0-D7)
-// 17   D1          *    * (bit 1 of the data bus)
-// 18   D2          *    * (bit 2 of the data bus)
-// 19   D3          *    * (bit 3 of the data bus)
+// 16   HSYNC            * 47 ohm resistor ---> VGA-Hsync
+// 17   VSYNC            * 47 ohm resistor ---> VGA-Vsync
+// 18   GREEN2           * VGA Green lo-bit --> 470 ohm resistor --> VGA_Green
+// 19   GREEN1           * VGA Green hi_bit --> 330 ohm resistor --> VGA_Green
 //
-// 20   D4          *    * (bit 4 of the data bus)
-// 21   D5          *    * (bit 5 of the data bus)
-// 22   D6          *    * (bit 6 of the data bus)
-// 23   NA
+// 20   BLUE             * 330 ohm resistor ---> VGA-Blue 
+// 21   RED              * 330 ohm resistor ---> VGA-Red 
+// 22   
+// 23   
 //
-// 24   NA
-// 25   NA
-// 26   D7          *    * (bit 7 of the data bus)
-// 27   DIR              * (controls the direction of the data bus buffer)
+// 24   
+// 25   
+// 26   
+// 27   
 //
-// 28   SYSRES      *      (Z80 bus reset state)
-// 29	-
-// 30	-
-// 31	-
+// 28   
+// 29	
+// 30	
+// 31	
 //
 //-----------------------------------------------------------------------------
 void InitGPIO(void)
 {
-    gpio_init(INT_PIN);
-    gpio_set_dir(INT_PIN, GPIO_OUT);
-    gpio_set_slew_rate(INT_PIN, GPIO_SLEW_RATE_FAST);
-    gpio_set_drive_strength(INT_PIN, GPIO_DRIVE_STRENGTH_2MA);
-    gpio_put(INT_PIN, 0); // deactivate intr
+    gpio_init(PS2_CLK);
+    gpio_set_dir(PS2_CLK, GPIO_IN);
+    gpio_set_pulls(PS2_CLK, true, false);
 
-    gpio_init(WAIT_PIN);
-    gpio_set_dir(WAIT_PIN, GPIO_OUT);
-    gpio_set_slew_rate(WAIT_PIN, GPIO_SLEW_RATE_FAST);
-    gpio_set_drive_strength(WAIT_PIN, GPIO_DRIVE_STRENGTH_2MA);
-    gpio_put(WAIT_PIN, 0); // deactivate wait
+    gpio_init(PS2_DATA);
+    gpio_set_dir(PS2_DATA, GPIO_IN);
+    gpio_set_pulls(PS2_DATA, true, false);
 
-    // CLK_SCLK - initailized by the SD-Card library
-    // CMD_MOSI
-    // DAT0_MISO
-    // DAT3_CS
+	gpio_init(DAT3_CS);
+	gpio_set_dir(DAT3_CS, GPIO_IN);
+	gpio_pull_up(DAT3_CS);
+}
 
-    gpio_init(LED_PIN);
-    gpio_set_dir(LED_PIN, GPIO_OUT);
-    gpio_set_slew_rate(LED_PIN, GPIO_SLEW_RATE_SLOW);
-    gpio_set_drive_strength(LED_PIN, GPIO_DRIVE_STRENGTH_2MA);
-    gpio_put(LED_PIN, 1); // LED off
+///////////////////////////////////////////////////////////////////////////////
+void initSPI(void)
+{
+    spi_init(spi0, 1000 * 1000);
+    spi_set_slave(spi0, true);
+    spi_set_format(spi0, 8, SPI_CPOL_1, SPI_CPHA_1, SPI_MSB_FIRST);
+    gpio_set_function(CLK_SCLK, GPIO_FUNC_SPI);
+    gpio_set_function(CMD_MOSI, GPIO_FUNC_SPI);
+    gpio_set_function(DAT0_MISO, GPIO_FUNC_SPI);
+    gpio_set_function(DAT3_CS, GPIO_FUNC_SPI);
+}
 
-    gpio_init(ADDRL_OE_PIN);
-    gpio_set_dir(ADDRL_OE_PIN, GPIO_OUT);
-    gpio_set_slew_rate(ADDRL_OE_PIN, GPIO_SLEW_RATE_FAST);
-    gpio_set_drive_strength(ADDRL_OE_PIN, GPIO_DRIVE_STRENGTH_12MA);
-    gpio_put(ADDRL_OE_PIN, 1); // deactivate low address bus input buffer
+///////////////////////////////////////////////////////////////////////////////
+void ServiceSPI(void)
+{
+    uint8_t out_buf[32];
+    uint8_t in_buf[32];
 
-    gpio_init(DATAB_OE_PIN);
-    gpio_set_dir(DATAB_OE_PIN, GPIO_OUT);
-    gpio_set_slew_rate(DATAB_OE_PIN, GPIO_SLEW_RATE_FAST);
-    gpio_set_drive_strength(DATAB_OE_PIN, GPIO_DRIVE_STRENGTH_12MA);
-    gpio_put(DATAB_OE_PIN, 1); // deactivate data bus I/O buffer
+    if (!spi_is_readable(spi0))
+    {
+        return;
+    }
 
-    gpio_init(ADDRH_OE_PIN);
-    gpio_set_dir(ADDRH_OE_PIN, GPIO_OUT);
-    gpio_set_slew_rate(ADDRH_OE_PIN, GPIO_SLEW_RATE_FAST);
-    gpio_set_drive_strength(ADDRH_OE_PIN, GPIO_DRIVE_STRENGTH_12MA);
-    gpio_put(ADDRH_OE_PIN, 1); // deactivate high address bus input buffer
+    in_buf[0] = 0;
+    spi_read_blocking(spi0, 0xFF, in_buf, 16);
 
-    gpio_init(IN_PIN);
-    gpio_set_dir(IN_PIN, GPIO_IN);
+    if (in_buf[0] != 1)
+    {
+        return;
+    }
 
-    gpio_init(RD_PIN);
-    gpio_set_dir(RD_PIN, GPIO_IN);
+    int x = in_buf[1];
+    int y = in_buf[2];
 
-    gpio_init(WR_PIN);
-    gpio_set_dir(WR_PIN, GPIO_IN);
+    in_buf[11] = 0;
 
-    gpio_init(OUT_PIN);
-    gpio_set_dir(OUT_PIN, GPIO_IN);
+    setTextSize(1);
+    setTextColorBig(text_color, BLACK);
 
-    gpio_init(MREQ_PIN);
-    gpio_set_dir(MREQ_PIN, GPIO_IN);
+    int font = 1;
 
-    gpio_init(D0_PIN);
-    gpio_set_dir(D0_PIN, GPIO_IN);
-
-    gpio_init(D1_PIN);
-    gpio_set_dir(D1_PIN, GPIO_IN);
-
-    gpio_init(D2_PIN);
-    gpio_set_dir(D2_PIN, GPIO_IN);
-
-    gpio_init(D3_PIN);
-    gpio_set_dir(D3_PIN, GPIO_IN);
-
-    gpio_init(D4_PIN);
-    gpio_set_dir(D4_PIN, GPIO_IN);
-
-    gpio_init(D5_PIN);
-    gpio_set_dir(D5_PIN, GPIO_IN);
-
-    gpio_init(D6_PIN);
-    gpio_set_dir(D6_PIN, GPIO_IN);
-
-    gpio_init(D7_PIN);
-    gpio_set_dir(D7_PIN, GPIO_IN);
-
-    gpio_init(DIR_PIN);
-    gpio_set_dir(DIR_PIN, GPIO_OUT);
-    gpio_set_slew_rate(DIR_PIN, GPIO_SLEW_RATE_FAST);
-    gpio_put(DIR_PIN, A_TO_B_DIR); // A to B direction
-
-    gpio_init(SYSRES_PIN);
-    gpio_set_dir(SYSRES_PIN, GPIO_IN);
-
-    gpio_init(CD_PIN);
-    gpio_set_dir(CD_PIN, GPIO_IN);
-    gpio_set_pulls(CD_PIN, true, false);
+    if (font == 1)
+    {
+        setCursor(x * 6, y * 12);
+        writeString80(in_buf+3);
+    }
+    else
+    {
+        setCursor(x * 8, y * 15);
+        writeStringBig(in_buf+3);
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -182,23 +155,11 @@ int main()
 
     InitGPIO();
     InitVars();
-    SDHC_Init();
-    FileSystemInit();
-    FdcInit();
-    // InitCli();
-
-    multicore_launch_core1(service_memory);
-
-    // wait for reset to be released
-    while (g_byResetActive)
-    {
-        tight_loop_contents();
-    }
+    initVGA();
+    initSPI();
 
     while (true)
     {
-        UpdateCounters();
-        FdcServiceStateMachine();
-        // ServiceCli();
+        ServiceSPI();
     }
 }

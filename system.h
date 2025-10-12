@@ -52,7 +52,4 @@ void  AddTrailingBackslash(char szFilePath[], int nMaxLen);
 	UINT64 time_us_64(void);
 #endif
 
-void UpdateCounters(void);
-void LoadIniFile(char* pszFileName);
-
 #endif

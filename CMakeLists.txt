@@ -15,9 +15,9 @@ if(WIN32)
 else()
     set(USERHOME $ENV{HOME})
 endif()
-set(sdkVersion 2.1.0)
+set(sdkVersion 2.2.0)
 set(toolchainVersion 13_3_Rel1)
-set(picotoolVersion 2.1.0)
+set(picotoolVersion 2.2.0-a4)
 set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
 if (EXISTS ${picoVscode})
     include(${picoVscode})
@@ -28,33 +28,34 @@ set(PICO_BOARD pico2 CACHE STRING "Board type")
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
 
-project(Floppy80 C CXX ASM)
+project(M1VGA C CXX ASM)
 
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
-add_subdirectory(lib/no-OS-FatFS-SD-SPI-RPi-Pico-master/FatFs_SPI build)
 
 # Add executable. Default name is the project name, version 0.1
 
-add_executable(Floppy80
+add_executable(M1VGA
     main.c
-    fdc.c
-    hw_config.c
-    sd_core.c
     system.c
     crc.c
-    file.c
-#    cli.c
-    memory.c
+    vga16_graphics.c
+    font_rom_80.c
 )
 
+# must match with pio filename and executable name from above
+pico_generate_pio_header(${PROJECT_NAME} ${CMAKE_CURRENT_LIST_DIR}/hsync.pio)
+pico_generate_pio_header(${PROJECT_NAME} ${CMAKE_CURRENT_LIST_DIR}/vsync.pio)
+pico_generate_pio_header(${PROJECT_NAME} ${CMAKE_CURRENT_LIST_DIR}/rgb.pio)
+
 # pull in common dependencies
-target_link_libraries(Floppy80
+target_link_libraries(M1VGA
     pico_stdlib
     pico_multicore
     hardware_pio
     hardware_irq
-    FatFs_SPI
+    hardware_dma
+    hardware_spi
 )
 
 # Enable usb output, disable uart output
@@ -62,10 +63,10 @@ pico_enable_stdio_usb(${PROJECT_NAME} 1)
 pico_enable_stdio_uart(${PROJECT_NAME} 0)
 
 if (PICO_CYW43_SUPPORTED)
-    target_link_libraries(Floppy80 pico_cyw43_arch_none)
+    target_link_libraries(M1VGA pico_cyw43_arch_none)
 endif()
 
 # create map/bin/hex file etc.
-pico_add_extra_outputs(Floppy80)
+pico_add_extra_outputs(M1VGA)
 
 # add url via pico_set_program_url

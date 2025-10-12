@@ -1,7 +1,5 @@
 #include "defines.h"
 #include "system.h"
-#include "fdc.h"
-#include "file.h"
 #include "stdlib.h"
 #include "ctype.h"
 #include "string.h"
@@ -11,47 +9,15 @@
 #include "hardware/clocks.h"
 #include "hardware/structs/systick.h"
 
-#include "sd_core.h"
-#include "util.h"
-
 //////////////////////////////////////////////////////////////////////////////////////////////////
 
 //////////////////////////////////////////////////////////////////////////////////////////////////
 
 // Note: g_ (among other) prefix is used to denote global variables
 
-//-----------------------------------------------------------------------------
-// counter for real time clock (RTC)
-
-static uint32_t g_dwResetTime;
-
-static uint8_t  g_byMonitorReset;
-static uint32_t g_dwResetCount;
-
-static uint64_t g_nTimeNow;
-static uint64_t g_nPrevTime;
-
-static uint32_t g_nRtcIntrCount;
-
 //////////////////////////////////////////////////////////////////////////////////////////////////
 void InitVars(void)
 {
-	g_dwResetTime    = 1000;	// 1ms
-
-	g_nTimeNow     = time_us_64();
-	g_nPrevTime    = g_nTimeNow;
-
-	g_nRtcIntrCount = 0;
-
-	g_byMonitorReset = FALSE;
-	g_dwResetCount   = 0;
-
-	g_byRtcIntrActive = false;
-
-	g_byIntrRequest = 0;
-
-	g_byResetActive = true;
-	g_byEnableIntr  = false;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -288,57 +254,3 @@ void strcpy_s(char* pszDst, int nDstSize, char* pszSrc)
 }
 
 #endif
-
-///////////////////////////////////////////////////////////////////////////////
-void UpdateCounters(void)
-{
-	uint64_t nDiff;
-
-	g_nTimeNow  = time_us_64();
-	nDiff       = g_nTimeNow - g_nPrevTime;
-	g_nPrevTime = g_nTimeNow;
-
-	g_nRtcIntrCount += nDiff;
-
-	if (g_nRtcIntrCount > 25000) // 25mS => 40Hz RTC interrupt
-	{
-		g_nRtcIntrCount  -= 25000;
-		g_byRtcIntrActive = true;
-		g_byEnableIntr    = true;
-	}
-
-	if (get_cd())		// 0 => card removed; 1 => card inserted;
-	{
-		if (g_dwSdCardPresenceCount < g_dwSdCardMaxPresenceCount)
-		{
-			g_dwSdCardPresenceCount = CountUp(g_dwSdCardPresenceCount, nDiff);
-		}
-	}
-	else
-	{
-		g_dwSdCardPresenceCount = 0;
-	}
-
-	if (g_byResetActive)
-	{
-		g_dwResetCount = CountUp(g_dwResetCount, nDiff);
-
-		if ((g_dwResetCount >= 1000) && g_byMonitorReset) // 1ms
-		{
-			g_byMonitorReset = FALSE;
-			FileCloseAll();
-			FileSystemInit();
-			FdcInit();
-		}
-		else if (g_dwResetCount >= 1000000) // 1s
-		{
-			multicore_reset_core1();
-			system_reset();
-		}
-	}
-	else
-	{
-		g_dwResetCount   = 0;
-		g_byMonitorReset = TRUE;
-	}
-}
