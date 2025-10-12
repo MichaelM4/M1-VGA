@@ -1,0 +1,344 @@
+#include "defines.h"
+#include "system.h"
+#include "fdc.h"
+#include "file.h"
+#include "stdlib.h"
+#include "ctype.h"
+#include "string.h"
+
+#include "pico/stdlib.h"
+#include "pico/multicore.h"
+#include "hardware/clocks.h"
+#include "hardware/structs/systick.h"
+
+#include "sd_core.h"
+#include "util.h"
+
+//////////////////////////////////////////////////////////////////////////////////////////////////
+
+//////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Note: g_ (among other) prefix is used to denote global variables
+
+//-----------------------------------------------------------------------------
+// counter for real time clock (RTC)
+
+static uint32_t g_dwResetTime;
+
+static uint8_t  g_byMonitorReset;
+static uint32_t g_dwResetCount;
+
+static uint64_t g_nTimeNow;
+static uint64_t g_nPrevTime;
+
+static uint32_t g_nRtcIntrCount;
+
+//////////////////////////////////////////////////////////////////////////////////////////////////
+void InitVars(void)
+{
+	g_dwResetTime    = 1000;	// 1ms
+
+	g_nTimeNow     = time_us_64();
+	g_nPrevTime    = g_nTimeNow;
+
+	g_nRtcIntrCount = 0;
+
+	g_byMonitorReset = FALSE;
+	g_dwResetCount   = 0;
+
+	g_byRtcIntrActive = false;
+
+	g_byIntrRequest = 0;
+
+	g_byResetActive = true;
+	g_byEnableIntr  = false;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+uint32_t CountDown(uint32_t nCount, uint32_t nAdjust)
+{
+	if (nCount > nAdjust)
+	{
+		nCount -= nAdjust;
+	}
+	else
+	{
+		nCount = 0;
+	}
+
+	return nCount;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+uint32_t CountUp(uint32_t nCount, uint32_t nAdjust)
+{
+	if (nCount < (0xFFFFFFFF - nAdjust))
+	{
+		nCount += nAdjust;
+	}
+
+	return nCount;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+char* SkipBlanks(char* psz)
+{
+	if (psz == NULL)
+	{
+		return NULL;
+	}
+	
+	while ((*psz == ' ') && (*psz != 0))
+	{
+		++psz;
+	}
+	
+	return psz;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+char* SkipToBlank(char* psz)
+{
+	if (psz == NULL)
+	{
+		return NULL;
+	}
+	
+	while ((*psz != ' ') && (*psz != 0))
+	{
+		++psz;
+	}
+	
+	return psz;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+char* GetWord(char* psz, char* dest, int max_len)
+{
+    int len = 0;
+
+    psz = SkipBlanks(psz);
+
+    while ((*psz != ' ') && (*psz != 0) && (len < max_len))
+    {
+        *dest = *psz;
+        ++psz;
+        ++dest;
+        ++len;
+    }
+
+    return psz;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+char* CopyLabelName(char* pszSrc, char* pszDst, int nMaxLen)
+{
+	int i = 0;
+	
+	while ((i < nMaxLen) && (*pszSrc != '=') && (*pszSrc != 0))
+	{
+		*pszDst = toupper(*pszSrc);
+		++pszDst;
+		++pszSrc;
+		++i;
+	}
+
+	*pszDst = 0;
+
+	if (*pszSrc == '=')
+	{
+		++pszSrc;
+	}
+	
+	return pszSrc;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+void CopyString(char* pszSrc, char* pszDst, int nMaxLen)
+{
+	int i;
+	
+	for (i = 0; i < nMaxLen; ++i)
+	{
+		if (*pszSrc != 0)
+		{
+			*pszDst = *pszSrc;
+			++pszSrc;
+		}
+		else
+		{
+			*pszDst = 0;
+		}
+
+		++pszDst;
+  	}
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+void StrToUpper(char* psz)
+{
+	while (*psz != 0)
+	{
+		*psz = toupper(*psz);
+		++psz;
+	}
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+char* stristr(char* psz, char* pszFind)
+{
+	char* psz1;
+	char* psz2;
+
+	while (*psz != 0)
+	{
+		if (tolower(*psz) == tolower(*pszFind))
+		{
+			psz1 = psz + 1;
+			psz2 = pszFind + 1;
+
+			while ((*psz1 != 0) && (*psz2 != 0) && (tolower(*psz1) == tolower(*psz2)))
+			{
+				++psz1;
+				++psz2;
+			}
+
+			if (*psz2 == 0)
+			{
+				return psz;
+			}
+		}
+
+		++psz;
+	}
+
+	return NULL;
+}
+
+#ifndef MFC
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// returns   0 if psz1 == psz2
+//			    -1 if psz1 < psz2
+//           1 if psz1 > psz2
+int stricmp(char* psz1, char* psz2)
+{
+	while ((tolower(*psz1) == tolower(*psz2)) && (*psz1 != 0) && (*psz2 != 0))
+	{
+		++psz1;
+		++psz2;
+	}
+
+	if ((*psz1 == 0) && (*psz2 == 0))
+	{
+		return 0;
+	}
+	else if (*psz1 == 0)
+	{
+		return -1;
+	}
+	else if (*psz2 == 0)
+	{
+		return 1;
+	}
+	else if (tolower(*psz1) < tolower(*psz2))
+	{
+		return -1;
+	}
+	else if (tolower(*psz1) > tolower(*psz2))
+	{
+		return 1;
+	}
+
+	return 0;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void strcat_s(char* pszDst, int nDstSize, char* pszSrc)
+{
+	int nLen = strlen(pszDst);
+
+	pszDst += nLen;
+	
+	while ((nLen < nDstSize) && (*pszSrc != 0))
+	{
+		*pszDst = *pszSrc;
+		++pszDst;
+		++pszSrc;
+		++nLen;
+	}
+
+	*pszDst = 0;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void strcpy_s(char* pszDst, int nDstSize, char* pszSrc)
+{
+	int nLen = 0;
+
+	while ((nLen < nDstSize) && (*pszSrc != 0))
+	{
+		*pszDst = *pszSrc;
+		++pszDst;
+		++pszSrc;
+		++nLen;
+	}
+
+	*pszDst = 0;
+}
+
+#endif
+
+///////////////////////////////////////////////////////////////////////////////
+void UpdateCounters(void)
+{
+	uint64_t nDiff;
+
+	g_nTimeNow  = time_us_64();
+	nDiff       = g_nTimeNow - g_nPrevTime;
+	g_nPrevTime = g_nTimeNow;
+
+	g_nRtcIntrCount += nDiff;
+
+	if (g_nRtcIntrCount > 25000) // 25mS => 40Hz RTC interrupt
+	{
+		g_nRtcIntrCount  -= 25000;
+		g_byRtcIntrActive = true;
+		g_byEnableIntr    = true;
+	}
+
+	if (get_cd())		// 0 => card removed; 1 => card inserted;
+	{
+		if (g_dwSdCardPresenceCount < g_dwSdCardMaxPresenceCount)
+		{
+			g_dwSdCardPresenceCount = CountUp(g_dwSdCardPresenceCount, nDiff);
+		}
+	}
+	else
+	{
+		g_dwSdCardPresenceCount = 0;
+	}
+
+	if (g_byResetActive)
+	{
+		g_dwResetCount = CountUp(g_dwResetCount, nDiff);
+
+		if ((g_dwResetCount >= 1000) && g_byMonitorReset) // 1ms
+		{
+			g_byMonitorReset = FALSE;
+			FileCloseAll();
+			FileSystemInit();
+			FdcInit();
+		}
+		else if (g_dwResetCount >= 1000000) // 1s
+		{
+			multicore_reset_core1();
+			system_reset();
+		}
+	}
+	else
+	{
+		g_dwResetCount   = 0;
+		g_byMonitorReset = TRUE;
+	}
+}
