@@ -31,7 +31,7 @@ typedef unsigned long      	dword;
 #define DAT3_CS       5
 
 #define LED_PIN       6
-#define CD_PIN        7
+#define SYNC_PIN      7
 
 #define PS2_CLK       14
 #define PS2_DATA      15

@@ -15,7 +15,7 @@
 #include "system.h"
 #include "vga16_graphics.h"
 
-uint8_t text_color = LIGHT_PINK;
+uint8_t text_color = 15;
 
 #define NUM_ROWS 16
 #define NUM_COLS 64
@@ -97,6 +97,10 @@ void InitGPIO(void)
 	gpio_init(DAT3_CS);
 	gpio_set_dir(DAT3_CS, GPIO_IN);
 	gpio_pull_up(DAT3_CS);
+
+    gpio_init(SYNC_PIN);
+    gpio_set_dir(SYNC_PIN, GPIO_IN);
+    gpio_pull_up(SYNC_PIN);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -114,8 +118,21 @@ void initSPI(void)
 ///////////////////////////////////////////////////////////////////////////////
 void ServiceSPI(void)
 {
+    static bool sync = true;
+
     uint8_t out_buf[32];
     uint8_t in_buf[32];
+
+    if (sync)
+    {
+        // wait for SYNC to go high
+        while (!gpio_get(SYNC_PIN));
+
+        // wait for SYNC to go low
+        while (gpio_get(SYNC_PIN));
+
+        // sync = false;
+    }
 
     if (!spi_is_readable(spi0))
     {
