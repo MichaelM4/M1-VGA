@@ -1,0 +1,70 @@
+.program spi_slave_arbitrary
+
+.wrap_target
+public entry_point:
+    mov isr, null           ; Discard any leftover bits from an aborted transfer
+public wait_cs_high:
+    wait 1 gpio 0           ; [Patched] Ensure CS is HIGH (idle)
+    pull noblock            ; Load TX byte into OSR (or 0 if empty)
+public wait_cs_low:
+    wait 0 gpio 0           ; [Patched] Wait for CS LOW (active)
+
+    out pins, 1             ; Output MSB immediately (Mode 0)
+    set x, 6                ; 7 remaining bits
+
+bitloop:
+public wait_sck_rise_1:
+    wait 1 gpio 0           ; [Patched] Wait for SCK rising edge
+    in pins, 1              ; Sample MOSI
+public wait_sck_fall_1:
+    wait 0 gpio 0           ; [Patched] Wait for SCK falling edge
+    out pins, 1             ; Output next MISO bit
+    jmp x-- bitloop
+
+public wait_sck_rise_2:
+    wait 1 gpio 0           ; [Patched] Wait for 8th SCK rising edge
+    in pins, 1              ; Sample final MOSI bit
+    push noblock            ; Push complete byte to RX FIFO
+public wait_sck_fall_2:
+    wait 0 gpio 0           ; [Patched] Wait for 8th SCK falling edge
+.wrap
+
+% c-sdk {
+#include "hardware/gpio.h"
+
+static inline void spi_slave_arbitrary_init(
+    PIO pio, uint sm, uint offset,
+    uint pin_rx, uint pin_tx, uint pin_sck, uint pin_cs
+) {
+    pio_sm_config c = spi_slave_arbitrary_program_get_default_config(offset);
+
+    sm_config_set_in_pins(&c, pin_rx);
+    sm_config_set_out_pins(&c, pin_tx, 1);
+    sm_config_set_out_shift(&c, false, false, 8);
+    sm_config_set_in_shift(&c, false, false, 8);
+    sm_config_set_clkdiv(&c, 1.0f);
+
+    // Patch wait instructions using auto-generated label offsets
+    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_cs_high]   = pio_encode_wait_gpio(true,  pin_cs);
+    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_cs_low]    = pio_encode_wait_gpio(false, pin_cs);
+    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_sck_rise_1]= pio_encode_wait_gpio(true,  pin_sck);
+    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_sck_fall_1]= pio_encode_wait_gpio(false, pin_sck);
+    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_sck_rise_2]= pio_encode_wait_gpio(true,  pin_sck);
+    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_sck_fall_2]= pio_encode_wait_gpio(false, pin_sck);
+
+    pio_gpio_init(pio, pin_rx);
+    pio_gpio_init(pio, pin_tx);
+    pio_gpio_init(pio, pin_sck);
+    pio_gpio_init(pio, pin_cs);
+    gpio_pull_up(pin_cs);
+
+    pio_sm_set_pindirs_with_mask(
+        pio, sm,
+        (1u << pin_tx),
+        (1u << pin_rx) | (1u << pin_tx) | (1u << pin_sck) | (1u << pin_cs)
+    );
+
+    pio_sm_init(pio, sm, offset + spi_slave_arbitrary_offset_entry_point, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+%}

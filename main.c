@@ -19,7 +19,25 @@ uint8_t text_color = 15;
 
 #define NUM_ROWS 16
 #define NUM_COLS 64
-uint8_t g_byVideoBuffer[NUM_ROWS*NUM_COLS];
+
+uint8_t g_bySpiBuffer[256];
+
+uint8_t g_byRequestBuffer[256];
+volatile int g_nRequestSize;
+
+uint8_t g_byDisplayLine[128];
+
+#include "spi_slave.pio.h"
+
+// Define any arbitrary GPIO pins
+#define SPI_PIN_SCK  2   // Clock (Input from Master)
+#define SPI_PIN_RX   3   // MOSI (Input from Master)
+#define SPI_PIN_TX   4   // MISO (Output to Master)
+#define SPI_PIN_CS   6   // Chip Select (Input from Master)
+
+PIO  spi_pio = pio1;
+uint spi_pio_sm;
+uint spi_pio_offset;
 
 ///////////////////////////////////////////////////////////////////////////////
 // API documentions is located at
@@ -96,89 +114,220 @@ void InitGPIO(void)
 
 	gpio_init(DAT3_CS);
 	gpio_set_dir(DAT3_CS, GPIO_IN);
-	gpio_pull_up(DAT3_CS);
-
-    gpio_init(SYNC_PIN);
-    gpio_set_dir(SYNC_PIN, GPIO_IN);
-    gpio_pull_up(SYNC_PIN);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-void initSPI(void)
+void pio_spi_slave_prepare_tx(PIO pio, uint sm, uint8_t tx_byte)
 {
-    spi_init(spi0, 1000 * 1000);
-    spi_set_slave(spi0, true);
-    spi_set_format(spi0, 8, SPI_CPOL_1, SPI_CPHA_1, SPI_MSB_FIRST);
-    gpio_set_function(CLK_SCLK, GPIO_FUNC_SPI);
-    gpio_set_function(CMD_MOSI, GPIO_FUNC_SPI);
-    gpio_set_function(DAT0_MISO, GPIO_FUNC_SPI);
-    gpio_set_function(DAT3_CS, GPIO_FUNC_SPI);
+    // Left-align byte to MSB (bit 31) for MSB-first shifting
+    pio_sm_put(pio, sm, ((uint32_t)tx_byte) << 24);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-void ServiceSPI(void)
+void __not_in_flash_func(ServiceSPI)(void)
 {
-    static bool sync = true;
+    uint8_t rx_byte = 0;
+    uint8_t eop = false;
+    uint8_t sop = true;
+    int     rx_index = 0;
 
-    uint8_t out_buf[32];
-    uint8_t in_buf[32];
-
-    if (sync)
+    while (1)
     {
-        // wait for SYNC to go high
-        while (!gpio_get(SYNC_PIN));
+        rx_byte = (uint8_t)pio_sm_get_blocking(spi_pio, spi_pio_sm);
 
-        // wait for SYNC to go low
-        while (gpio_get(SYNC_PIN));
+        switch (rx_byte)
+        {
+            case ':':
+                sop = true;
+                eop = false;
+                rx_index = 0;
+                g_bySpiBuffer[rx_index] = rx_byte;
+                ++rx_index;
+                break;
 
-        // sync = false;
+            case '\n':
+                break;
+
+            case '\r':
+                if (sop)
+                {
+                    eop = true;
+                }
+
+                break;
+
+            default:
+                if (rx_index < sizeof(g_bySpiBuffer))
+                {
+                    g_bySpiBuffer[rx_index] = rx_byte;
+                    ++rx_index;
+                }
+
+                break;
+        }
+
+        if (sop && eop && rx_index) // received a complete frame
+        {
+            memcpy(g_byRequestBuffer, g_bySpiBuffer, rx_index);
+            g_nRequestSize = rx_index;
+            sop = false;
+            eop = false;
+        }
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+uint8_t DecodeHexChar(uint8_t c)
+{
+    if ((c >= '0') && (c <= '9'))
+    {
+        return (c - '0');
+    }
+    
+    if ((c >= 'A') && (c <= 'F'))
+    {
+        return (c - 'A' + 10);
     }
 
-    if (!spi_is_readable(spi0))
+    if ((c >= 'a') && (c <= 'f'))
     {
-        return;
+        return (c - 'a' + 10);
     }
 
-    in_buf[0] = 0;
-    spi_read_blocking(spi0, 0xFF, in_buf, 16);
+    return 0;
+}
 
-    if (in_buf[0] != 1)
-    {
-        return;
-    }
+///////////////////////////////////////////////////////////////////////////////
+uint8_t DecodeHexByte(uint8_t* psz)
+{
+    uint8_t ret = 0;
 
-    int x = in_buf[1];
-    int y = in_buf[2];
+    ret  = DecodeHexChar(*psz) << 4;
+    ++psz;
+    ret += DecodeHexChar(*psz);
 
+    return ret;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+void ProcessDisplayLineRequest(uint8_t* psz)
+{
+    int x, y, n, i;
+
+    x = DecodeHexByte(psz);
+    psz += 2;
+    y = DecodeHexByte(psz);
+    psz += 2;
+    
     if ((x >= NUM_COLS) || (y >= NUM_ROWS))
     {
         return;
     }
 
-    if (memcmp(g_byVideoBuffer+y*NUM_COLS+x, in_buf+3, 8) == 0)
+    n = DecodeHexByte(psz);
+    psz += 2;
+
+    if (n > (sizeof(g_byDisplayLine) - 1))
     {
-        return;
+        n = sizeof(g_byDisplayLine) - 1;
     }
 
-    memcpy(g_byVideoBuffer+y*NUM_COLS+x, in_buf+3, 8);
+    for (i = 0; i < n; ++i)
+    {
+        g_byDisplayLine[i] = DecodeHexByte(psz);
+        psz += 2;
+    }
 
-    in_buf[11] = 0;
+    g_byDisplayLine[i] = 0;
 
     setTextSize(1);
     setTextColorBig(text_color, BLACK);
 
-    int font = 0;
+    int font = 1;
 
     if (font == 1)
     {
         setCursor(x * 6, y * 12);
-        writeString80(in_buf+3);
+        writeString80(g_byDisplayLine);
     }
     else
     {
         setCursor(x * 8, y * 15);
-        writeStringBig(in_buf+3);
+        writeStringBig(g_byDisplayLine);
     }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+void ProcessRequest(uint8_t* psz, int size)
+{
+    int code;
+
+    if (*psz != ':')
+    {
+        return;
+    }
+
+    ++psz;
+
+    code = DecodeHexByte(psz);
+    psz += 2;
+
+    switch (code)
+    {
+        case 1:
+            ProcessDisplayLineRequest(psz);
+            break;
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Interrupt handler called whenever CS rises (end of frame or early abort)
+void cs_rising_isr(uint gpio, uint32_t events)
+{
+    if (gpio == SPI_PIN_CS && (events & GPIO_IRQ_EDGE_RISE))
+    {
+        // Guard against noise/ringing: only reset if CS is actually still HIGH
+        if (!gpio_get(SPI_PIN_CS))
+        {
+            return;
+        }
+        
+        // Restart SM to entry_point (mov isr, null clears partial bits),
+        // but DO NOT clear the RX FIFO so completed bytes are preserved!
+        pio_sm_set_enabled(spi_pio, spi_pio_sm, false);
+        pio_sm_restart(spi_pio, spi_pio_sm);
+        pio_sm_exec(spi_pio, spi_pio_sm, pio_encode_jmp(spi_pio_offset + spi_slave_arbitrary_offset_entry_point));
+        pio_sm_set_enabled(spi_pio, spi_pio_sm, true);
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+void InitSpiPio(void)
+{
+    // 1. Force a clean hardware reset of PIO1 before configuring anything
+    reset_block(RESETS_RESET_PIO1_BITS);
+    unreset_block_wait(RESETS_RESET_PIO1_BITS);
+
+    // 2. Configure CS pull-up early and let the line settle before starting PIO
+    gpio_init(SPI_PIN_CS);
+    gpio_set_dir(SPI_PIN_CS, GPIO_IN);
+    gpio_pull_up(SPI_PIN_CS);
+    busy_wait_us(100);
+    
+    // 3. Load and initialize PIO SPI slave (keep SM disabled until IRQ & FIFO are ready)
+    spi_pio_sm     = pio_claim_unused_sm(spi_pio, true);
+    spi_pio_offset = pio_add_program(spi_pio, &spi_slave_arbitrary_program);
+    spi_slave_arbitrary_init(spi_pio, spi_pio_sm, spi_pio_offset, SPI_PIN_RX, SPI_PIN_TX, SPI_PIN_SCK, SPI_PIN_CS);
+    pio_sm_set_enabled(spi_pio, spi_pio_sm, false);
+
+    // 4. Clear any stale GPIO IRQ latched during SWD flashing before enabling the interrupt
+    gpio_acknowledge_irq(SPI_PIN_CS, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL);
+    gpio_set_irq_enabled_with_callback(SPI_PIN_CS, GPIO_IRQ_EDGE_RISE, true, &cs_rising_isr);
+
+    // 5. Reset SM cleanly to entry_point, pre-load TX FIFO, and start
+    pio_sm_restart(spi_pio, spi_pio_sm);
+    pio_sm_exec(spi_pio, spi_pio_sm, pio_encode_jmp(spi_pio_offset + spi_slave_arbitrary_offset_entry_point));
+    pio_sm_set_enabled(spi_pio, spi_pio_sm, true);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -186,14 +335,24 @@ int main()
 {
     stdio_init_all();
 
-    memset(g_byVideoBuffer, 0, sizeof(g_byVideoBuffer));
     InitGPIO();
     InitVars();
     initVGA();
-    initSPI();
+    InitSpiPio();
+
+    setTextSize(1);
+    setTextColorBig(text_color, BLACK);
+    setCursor(6, 12);
+    writeString80("Waiting for text from the Floppy80");
+
+    multicore_launch_core1(ServiceSPI);
 
     while (true)
     {
-        ServiceSPI();
+        if (g_nRequestSize)
+        {
+            ProcessRequest(g_byRequestBuffer, g_nRequestSize);
+            g_nRequestSize = 0;
+        }
     }
 }
