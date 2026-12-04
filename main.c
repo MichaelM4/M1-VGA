@@ -29,15 +29,11 @@ uint8_t g_byDisplayLine[128];
 
 #include "spi_slave.pio.h"
 
-// Define any arbitrary GPIO pins
-#define SPI_PIN_SCK  2   // Clock (Input from Master)
-#define SPI_PIN_RX   3   // MOSI (Input from Master)
-#define SPI_PIN_TX   4   // MISO (Output to Master)
-#define SPI_PIN_CS   6   // Chip Select (Input from Master)
-
 PIO  spi_pio = pio1;
 uint spi_pio_sm;
 uint spi_pio_offset;
+
+volatile uint g_rx_count = 0;
 
 ///////////////////////////////////////////////////////////////////////////////
 // API documentions is located at
@@ -133,7 +129,10 @@ void __not_in_flash_func(ServiceSPI)(void)
 
     while (1)
     {
-        rx_byte = (uint8_t)pio_sm_get_blocking(spi_pio, spi_pio_sm);
+        while (pio_sm_is_rx_fifo_empty(spi_pio, spi_pio_sm));
+        rx_byte = (uint8_t)pio_sm_get(spi_pio, spi_pio_sm);
+
+        ++g_rx_count;
 
         switch (rx_byte)
         {
@@ -281,27 +280,6 @@ void ProcessRequest(uint8_t* psz, int size)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Interrupt handler called whenever CS rises (end of frame or early abort)
-void cs_rising_isr(uint gpio, uint32_t events)
-{
-    if (gpio == SPI_PIN_CS && (events & GPIO_IRQ_EDGE_RISE))
-    {
-        // Guard against noise/ringing: only reset if CS is actually still HIGH
-        if (!gpio_get(SPI_PIN_CS))
-        {
-            return;
-        }
-        
-        // Restart SM to entry_point (mov isr, null clears partial bits),
-        // but DO NOT clear the RX FIFO so completed bytes are preserved!
-        pio_sm_set_enabled(spi_pio, spi_pio_sm, false);
-        pio_sm_restart(spi_pio, spi_pio_sm);
-        pio_sm_exec(spi_pio, spi_pio_sm, pio_encode_jmp(spi_pio_offset + spi_slave_arbitrary_offset_entry_point));
-        pio_sm_set_enabled(spi_pio, spi_pio_sm, true);
-    }
-}
-
-///////////////////////////////////////////////////////////////////////////////
 void InitSpiPio(void)
 {
     // 1. Force a clean hardware reset of PIO1 before configuring anything
@@ -312,22 +290,61 @@ void InitSpiPio(void)
     gpio_init(SPI_PIN_CS);
     gpio_set_dir(SPI_PIN_CS, GPIO_IN);
     gpio_pull_up(SPI_PIN_CS);
-    busy_wait_us(100);
+    busy_wait_us(1000);
     
     // 3. Load and initialize PIO SPI slave (keep SM disabled until IRQ & FIFO are ready)
     spi_pio_sm     = pio_claim_unused_sm(spi_pio, true);
-    spi_pio_offset = pio_add_program(spi_pio, &spi_slave_arbitrary_program);
-    spi_slave_arbitrary_init(spi_pio, spi_pio_sm, spi_pio_offset, SPI_PIN_RX, SPI_PIN_TX, SPI_PIN_SCK, SPI_PIN_CS);
-    pio_sm_set_enabled(spi_pio, spi_pio_sm, false);
+    spi_pio_offset = pio_add_program(spi_pio, &spi_slave_program);
+    spi_slave_init(spi_pio, spi_pio_sm, spi_pio_offset);
+}
 
-    // 4. Clear any stale GPIO IRQ latched during SWD flashing before enabling the interrupt
-    gpio_acknowledge_irq(SPI_PIN_CS, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL);
-    gpio_set_irq_enabled_with_callback(SPI_PIN_CS, GPIO_IRQ_EDGE_RISE, true, &cs_rising_isr);
+///////////////////////////////////////////////////////////////////////////////
+void ShowStats(void)
+{
+    static uint prev = 0;
+    char buf[128];
 
-    // 5. Reset SM cleanly to entry_point, pre-load TX FIFO, and start
-    pio_sm_restart(spi_pio, spi_pio_sm);
-    pio_sm_exec(spi_pio, spi_pio_sm, pio_encode_jmp(spi_pio_offset + spi_slave_arbitrary_offset_entry_point));
-    pio_sm_set_enabled(spi_pio, spi_pio_sm, true);
+    if ((g_rx_count - prev) < 1000)
+    {
+        return;
+    }
+
+    sprintf(buf, "%d", g_rx_count);
+    prev = g_rx_count;
+
+    setCursor(6, 20*12);
+    writeString80(buf);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+void restart_pio_sm(PIO pio, uint sm, uint offset)
+{
+    // 1. Pause the state machine
+    pio_sm_set_enabled(pio, sm, false);
+
+    // 2. Clear the TX and RX FIFOs
+    pio_sm_clear_fifos(pio, sm);
+
+    // 3. Reset internal SM state (shift counters, clock divider, etc.)
+    pio_sm_restart(pio, sm);
+
+    // 4. Force the Program Counter (PC) back to the start of the program
+    pio_sm_exec(pio, sm, pio_encode_jmp(offset));
+
+    // 5. Re-enable the state machine
+    pio_sm_set_enabled(pio, sm, true);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+void monitor_system(void)
+{
+    if (g_rx_count < 100000) // then we are not synchronized to each byte transfer
+    {
+        return;
+    }
+
+    restart_pio_sm(spi_pio, spi_pio_sm, spi_pio_offset);
+    g_rx_count = 0;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -353,6 +370,10 @@ int main()
         {
             ProcessRequest(g_byRequestBuffer, g_nRequestSize);
             g_nRequestSize = 0;
+            g_rx_count = 0;
         }
+
+        ShowStats();
+        monitor_system();
     }
 }

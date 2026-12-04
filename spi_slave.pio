@@ -1,70 +1,98 @@
-.program spi_slave_arbitrary
+.program spi_slave
+
+; Pin mapping:
+; - JMP pin:   SCK (GPIO 2)
+; - IN base:   RX (GPIO 3) -> bit 0 = RX(3), bit 3 = CS(6)
+; - OUT pin 0: TX / MISO (GPIO 4)
+; - SET pin 0: TX / MISO (GPIO 4)
+; - Autopush enabled (threshold = 8, shift left)
 
 .wrap_target
-public entry_point:
-    mov isr, null           ; Discard any leftover bits from an aborted transfer
-public wait_cs_high:
-    wait 1 gpio 0           ; [Patched] Ensure CS is HIGH (idle)
-    pull noblock            ; Load TX byte into OSR (or 0 if empty)
-public wait_cs_low:
-    wait 0 gpio 0           ; [Patched] Wait for CS LOW (active)
+idle:
+    set pindirs, 0          ; Tri-state TX (GPIO 4) when CS is HIGH
+    mov osr, pins           ; Read pins starting at GPIO 3
+    out null, 3             ; Discard GPIOs 3, 4, 5
+    out x, 1                ; Shift GPIO 6 (CS) into X
+    jmp x--, idle           ; Stay in idle while CS is HIGH (X != 0)
 
-    out pins, 1             ; Output MSB immediately (Mode 0)
-    set x, 6                ; 7 remaining bits
+    set pindirs, 1          ; CS is LOW -> Drive TX (GPIO 4)
 
-bitloop:
-public wait_sck_rise_1:
-    wait 1 gpio 0           ; [Patched] Wait for SCK rising edge
-    in pins, 1              ; Sample MOSI
-public wait_sck_fall_1:
-    wait 0 gpio 0           ; [Patched] Wait for SCK falling edge
-    out pins, 1             ; Output next MISO bit
-    jmp x-- bitloop
+byte_loop:
+    mov isr, null           ; Clear ISR for clean 8-bit autopush
+    set x, 0                ; Default 0x00 if TX FIFO is empty
+    pull noblock            ; Pull 32-bit word into OSR (TX byte in bits 7..0)
+    out null, 24            ; Discard upper 24 bits so OSR empties after 8 bits
 
-public wait_sck_rise_2:
-    wait 1 gpio 0           ; [Patched] Wait for 8th SCK rising edge
-    in pins, 1              ; Sample final MOSI bit
-    push noblock            ; Push complete byte to RX FIFO
-public wait_sck_fall_2:
-    wait 0 gpio 0           ; [Patched] Wait for 8th SCK falling edge
+bit_loop:
+    out pins, 1             ; Shift 1 bit out to TX (GPIO 4)
+
+wait_sck_high:
+    mov y, osr              ; Backup remaining TX bits into Y
+    mov osr, pins           ; Read GPIOs 3..6
+    out null, 3             ; Discard GPIOs 3, 4, 5
+    out x, 1                ; Extract CS (GPIO 6) into X
+    mov osr, y              ; Restore remaining TX bits to OSR
+    jmp x--, idle           ; Abort immediately if CS went HIGH
+    jmp pin, sck_high       ; Jump if SCK (GPIO 2) is HIGH
+    jmp wait_sck_high       ; Otherwise keep polling
+
+sck_high:
+    in pins, 1              ; Sample RX (GPIO 3) on rising SCK edge (autopushes at 8 bits)
+
+wait_sck_low:
+    mov y, osr              ; Backup remaining TX bits into Y
+    mov osr, pins           ; Read GPIOs 3..6
+    out null, 3             ; Discard GPIOs 3, 4, 5
+    out x, 1                ; Extract CS (GPIO 6) into X
+    mov osr, y              ; Restore remaining TX bits to OSR
+    jmp x--, idle           ; Abort immediately if CS went HIGH
+    jmp pin, wait_sck_low   ; Stay here while SCK (GPIO 2) is HIGH
+
+    jmp !osre, bit_loop     ; Repeat until all 8 bits in OSR are shifted out
+    jmp byte_loop           ; Immediately start next byte (CS still LOW)
 .wrap
 
 % c-sdk {
 #include "hardware/gpio.h"
+#define SPI_PIN_SCK 2
+#define SPI_PIN_RX  3   // MOSI
+#define SPI_PIN_TX  4   // MISO
+#define SPI_PIN_CS  6
 
-static inline void spi_slave_arbitrary_init(
-    PIO pio, uint sm, uint offset,
-    uint pin_rx, uint pin_tx, uint pin_sck, uint pin_cs
-) {
-    pio_sm_config c = spi_slave_arbitrary_program_get_default_config(offset);
+void spi_slave_init(PIO pio, uint sm, uint offset) {
+    pio_sm_config c = spi_slave_program_get_default_config(offset);
 
-    sm_config_set_in_pins(&c, pin_rx);
-    sm_config_set_out_pins(&c, pin_tx, 1);
+    // 1. Configure Pin Mappings
+    sm_config_set_jmp_pin(&c, SPI_PIN_SCK);       // JMP pin = SCK (GPIO 2)
+    sm_config_set_in_pins(&c, SPI_PIN_RX);        // IN base = RX (GPIO 3), CS is offset +3 (GPIO 6)
+    sm_config_set_out_pins(&c, SPI_PIN_TX, 1);    // OUT pin 0 = TX (GPIO 4)
+    sm_config_set_set_pins(&c, SPI_PIN_TX, 1);    // SET pin 0 = TX (GPIO 4)
+
+    // 2. Configure Shift Registers
+    // IN: Shift left (MSB first), Autopush ENABLED at 8 bits
+    sm_config_set_in_shift(&c, false, true, 8);
+    // OUT: Shift left (MSB first), Autopull DISABLED (handled via 'pull noblock')
     sm_config_set_out_shift(&c, false, false, 8);
-    sm_config_set_in_shift(&c, false, false, 8);
+
+    // 3. Initialize GPIOs for PIO
+    pio_gpio_init(pio, SPI_PIN_SCK);
+    pio_gpio_init(pio, SPI_PIN_RX);
+    pio_gpio_init(pio, SPI_PIN_TX);
+    pio_gpio_init(pio, SPI_PIN_CS);
+
+    gpio_pull_up(SPI_PIN_CS); // Keep CS high when idle
+
+    // Set all pins to inputs initially (PIO controls TX direction via 'set pindirs')
+    pio_sm_set_consecutive_pindirs(pio, sm, SPI_PIN_SCK, 1, false);
+    pio_sm_set_consecutive_pindirs(pio, sm, SPI_PIN_RX, 1, false);
+    pio_sm_set_consecutive_pindirs(pio, sm, SPI_PIN_TX, 1, false);
+    pio_sm_set_consecutive_pindirs(pio, sm, SPI_PIN_CS, 1, false);
+
+    // 4. Run at full system clock (125 MHz / 133 MHz) for fast polling loops
     sm_config_set_clkdiv(&c, 1.0f);
 
-    // Patch wait instructions using auto-generated label offsets
-    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_cs_high]   = pio_encode_wait_gpio(true,  pin_cs);
-    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_cs_low]    = pio_encode_wait_gpio(false, pin_cs);
-    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_sck_rise_1]= pio_encode_wait_gpio(true,  pin_sck);
-    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_sck_fall_1]= pio_encode_wait_gpio(false, pin_sck);
-    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_sck_rise_2]= pio_encode_wait_gpio(true,  pin_sck);
-    pio->instr_mem[offset + spi_slave_arbitrary_offset_wait_sck_fall_2]= pio_encode_wait_gpio(false, pin_sck);
-
-    pio_gpio_init(pio, pin_rx);
-    pio_gpio_init(pio, pin_tx);
-    pio_gpio_init(pio, pin_sck);
-    pio_gpio_init(pio, pin_cs);
-    gpio_pull_up(pin_cs);
-
-    pio_sm_set_pindirs_with_mask(
-        pio, sm,
-        (1u << pin_tx),
-        (1u << pin_rx) | (1u << pin_tx) | (1u << pin_sck) | (1u << pin_cs)
-    );
-
-    pio_sm_init(pio, sm, offset + spi_slave_arbitrary_offset_entry_point, &c);
+    pio_sm_init(pio, sm, offset, &c);
     pio_sm_set_enabled(pio, sm, true);
 }
+
 %}
