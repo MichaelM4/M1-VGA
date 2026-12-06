@@ -25,7 +25,7 @@ uint8_t g_bySpiBuffer[256];
 uint8_t g_byRequestBuffer[256];
 volatile int g_nRequestSize;
 
-uint8_t g_byDisplayLine[128];
+uint8_t g_byBinaryBuffer[128];
 
 #include "spi_slave.pio.h"
 
@@ -209,35 +209,24 @@ uint8_t DecodeHexByte(uint8_t* psz)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-void ProcessDisplayLineRequest(uint8_t* psz)
+void ProcessDisplayLineRequest(uint8_t* pby)
 {
-    int x, y, n, i;
+    int x, y, n;
 
-    x = DecodeHexByte(psz);
-    psz += 2;
-    y = DecodeHexByte(psz);
-    psz += 2;
+    x = *pby;
+    ++pby;
+    y = *pby;
+    ++pby;
     
     if ((x >= NUM_COLS) || (y >= NUM_ROWS))
     {
         return;
     }
 
-    n = DecodeHexByte(psz);
-    psz += 2;
+    n = *pby;
+    ++pby;
 
-    if (n > (sizeof(g_byDisplayLine) - 1))
-    {
-        n = sizeof(g_byDisplayLine) - 1;
-    }
-
-    for (i = 0; i < n; ++i)
-    {
-        g_byDisplayLine[i] = DecodeHexByte(psz);
-        psz += 2;
-    }
-
-    g_byDisplayLine[i] = 0;
+    *(pby+n) = 0;
 
     setTextSize(1);
     setTextColorBig(text_color, BLACK);
@@ -247,34 +236,83 @@ void ProcessDisplayLineRequest(uint8_t* psz)
     if (font == 1)
     {
         setCursor(x * 6, y * 12);
-        writeString80(g_byDisplayLine);
+        writeString80(pby);
     }
     else
     {
         setCursor(x * 8, y * 15);
-        writeStringBig(g_byDisplayLine);
+        writeStringBig(pby);
     }
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-void ProcessRequest(uint8_t* psz, int size)
+int DecodeRequest(uint8_t* pszSrc, int nSrcLen, uint8_t* pbyDest, int nDestSize)
 {
-    int code;
+    uint8_t cs = 0;
+    uint8_t by;
+    int     nDecodeSize = 0;
 
+    nSrcLen -= 2; // don't include the checksum
+
+    while ((nSrcLen > 0) && (nDestSize > 0))
+    {
+        by = DecodeHexByte(pszSrc);
+        pszSrc += 2;
+
+        cs += by;
+        ++nDecodeSize;
+
+        *pbyDest = by;
+        ++pbyDest;
+
+        nSrcLen -= 2;
+        --nDestSize;
+    }
+
+    // less than 0 -> odd number of characters which is an error
+    // greater than 0 -> not enough room in destination buffer
+    if (nSrcLen != 0)
+    {
+        return -1;
+    }
+
+    // verify check sum
+    cs = ~cs + 1; // final cs calculation
+    by = DecodeHexByte(pszSrc); // decode cs
+
+    if (cs != by) // then checksums do not match
+    {
+        return -1;
+    }
+
+    // null terminate in case it is a string
+    *pbyDest = 0;
+
+    return nDecodeSize;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+void ProcessRequest(uint8_t* psz, int len)
+{
     if (*psz != ':')
     {
         return;
     }
 
     ++psz;
+    --len;
 
-    code = DecodeHexByte(psz);
-    psz += 2;
+    int size = DecodeRequest(psz, len, g_byBinaryBuffer, sizeof(g_byBinaryBuffer));
 
-    switch (code)
+    if (size < 0)
+    {
+        return;
+    }
+
+    switch (g_byBinaryBuffer[0])
     {
         case 1:
-            ProcessDisplayLineRequest(psz);
+            ProcessDisplayLineRequest(g_byBinaryBuffer+1);
             break;
     }
 }
@@ -368,6 +406,7 @@ int main()
     {
         if (g_nRequestSize)
         {
+            g_byRequestBuffer[g_nRequestSize] = 0;
             ProcessRequest(g_byRequestBuffer, g_nRequestSize);
             g_nRequestSize = 0;
             g_rx_count = 0;
