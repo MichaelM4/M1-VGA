@@ -20,12 +20,17 @@ uint8_t text_color = 15;
 #define NUM_ROWS 16
 #define NUM_COLS 64
 
-uint8_t g_bySpiBuffer[256];
+#define NUM_SPI_BUFFERS 2
+#define SPI_BUFFER_SIZE 256
 
-uint8_t g_byRequestBuffer[256];
-volatile int g_nRequestSize;
+uint8_t g_bySpiBuffer[NUM_SPI_BUFFERS][SPI_BUFFER_SIZE];
+int g_nActiveSpiBuffer = 0;
 
-uint8_t g_byBinaryBuffer[128];
+uint8_t g_byRequestBuffer[SPI_BUFFER_SIZE];
+volatile int g_nRequestSize   = 0;
+volatile int g_nRequestBuffer = -1;
+
+uint8_t g_byBinaryBuffer[SPI_BUFFER_SIZE/2];
 
 #include "spi_slave.pio.h"
 
@@ -33,7 +38,14 @@ PIO  spi_pio = pio1;
 uint spi_pio_sm;
 uint spi_pio_offset;
 
-volatile uint g_rx_count = 0;
+volatile uint    g_rx_byte_count = 0;
+volatile uint    g_errors = 0;
+volatile uint8_t g_status = 0;
+
+#define MAX_COLS 132
+#define MAX_ROWS 24
+
+uint8_t g_byDisplayBuffer[MAX_ROWS][MAX_COLS];
 
 ///////////////////////////////////////////////////////////////////////////////
 // API documentions is located at
@@ -68,7 +80,7 @@ volatile uint g_rx_count = 0;
 // 7    
 //
 // 8    
-// 9    
+// 9    LED
 // 10   
 // 11   
 //
@@ -110,6 +122,10 @@ void InitGPIO(void)
 
 	gpio_init(DAT3_CS);
 	gpio_set_dir(DAT3_CS, GPIO_IN);
+
+    gpio_init(LED_PIN);
+    gpio_set_dir(LED_PIN, GPIO_OUT);
+ 	gpio_put(LED_PIN, 0);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -132,7 +148,7 @@ void __not_in_flash_func(ServiceSPI)(void)
         while (pio_sm_is_rx_fifo_empty(spi_pio, spi_pio_sm));
         rx_byte = (uint8_t)pio_sm_get(spi_pio, spi_pio_sm);
 
-        ++g_rx_count;
+        ++g_rx_byte_count;
 
         switch (rx_byte)
         {
@@ -140,7 +156,7 @@ void __not_in_flash_func(ServiceSPI)(void)
                 sop = true;
                 eop = false;
                 rx_index = 0;
-                g_bySpiBuffer[rx_index] = rx_byte;
+                g_bySpiBuffer[g_nActiveSpiBuffer][rx_index] = rx_byte;
                 ++rx_index;
                 break;
 
@@ -156,9 +172,9 @@ void __not_in_flash_func(ServiceSPI)(void)
                 break;
 
             default:
-                if (rx_index < sizeof(g_bySpiBuffer))
+                if (rx_index < sizeof(g_bySpiBuffer[0]))
                 {
-                    g_bySpiBuffer[rx_index] = rx_byte;
+                    g_bySpiBuffer[g_nActiveSpiBuffer][rx_index] = rx_byte;
                     ++rx_index;
                 }
 
@@ -167,10 +183,19 @@ void __not_in_flash_func(ServiceSPI)(void)
 
         if (sop && eop && rx_index) // received a complete frame
         {
-            memcpy(g_byRequestBuffer, g_bySpiBuffer, rx_index);
-            g_nRequestSize = rx_index;
+            // double buffer rx data and process in forground and not here
+            // memcpy(g_byRequestBuffer, g_bySpiBuffer, rx_index);
+            g_nRequestBuffer = g_nActiveSpiBuffer;
+            g_nRequestSize   = rx_index;
             sop = false;
             eop = false;
+
+            ++g_nActiveSpiBuffer;
+
+            if (g_nActiveSpiBuffer >= NUM_SPI_BUFFERS)
+            {
+                g_nActiveSpiBuffer = 0;
+            }
         }
     }
 }
@@ -211,7 +236,7 @@ uint8_t DecodeHexByte(uint8_t* psz)
 ///////////////////////////////////////////////////////////////////////////////
 void ProcessDisplayLineRequest(uint8_t* pby)
 {
-    int x, y, n;
+    uint x, y, n;
 
     x = *pby;
     ++pby;
@@ -228,6 +253,16 @@ void ProcessDisplayLineRequest(uint8_t* pby)
 
     *(pby+n) = 0;
 
+    if (memcmp(g_byDisplayBuffer[y], pby, n) == 0) // then the text has not changed
+    {
+        return;
+    }
+    
+    if ((n < sizeof(g_byDisplayBuffer[0])) && (y < MAX_ROWS))
+    {
+        memcpy(g_byDisplayBuffer[y], pby, n);
+    }
+
     setTextSize(1);
     setTextColorBig(text_color, BLACK);
 
@@ -242,6 +277,21 @@ void ProcessDisplayLineRequest(uint8_t* pby)
     {
         setCursor(x * 8, y * 15);
         writeStringBig(pby);
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+void ProcessStatusRequest(uint8_t* pby)
+{
+    g_status = *pby;
+
+    if (*pby & 0x01)
+    {
+ 	    gpio_put(LED_PIN, 1);
+    }
+    else
+    {
+     	gpio_put(LED_PIN, 0);
     }
 }
 
@@ -306,13 +356,20 @@ void ProcessRequest(uint8_t* psz, int len)
 
     if (size < 0)
     {
+        ++g_errors;
         return;
     }
+
+    g_rx_byte_count = 0;
 
     switch (g_byBinaryBuffer[0])
     {
         case 1:
             ProcessDisplayLineRequest(g_byBinaryBuffer+1);
+            break;
+
+        case 2:
+            ProcessStatusRequest(g_byBinaryBuffer+1);
             break;
     }
 }
@@ -339,19 +396,36 @@ void InitSpiPio(void)
 ///////////////////////////////////////////////////////////////////////////////
 void ShowStats(void)
 {
-    static uint prev = 0;
+    static uint    prev_rx_count = 0;
+    static uint    prev_errors = 0; 
+    static uint8_t prev_status = 0;
     char buf[128];
 
-    if ((g_rx_count - prev) < 1000)
+    if ((g_rx_byte_count - prev_rx_count) > 10000)
     {
-        return;
+        sprintf(buf, "RX bytes: %-8ld", g_rx_byte_count);
+        prev_rx_count = g_rx_byte_count;
+
+        setCursor(6, 26*12);
+        writeString80(buf);
+    }
+    
+    if (g_errors != prev_errors)
+    {
+        sprintf(buf, "Decode errors: %-8ld", g_errors);
+        prev_errors = g_errors;
+
+        setCursor(6, 27*12);
+        writeString80(buf);
     }
 
-    sprintf(buf, "%d", g_rx_count);
-    prev = g_rx_count;
-
-    setCursor(6, 20*12);
-    writeString80(buf);
+    if (prev_status != g_status)
+    {
+        sprintf(buf, "Status: 0x%02X", g_status);
+        setCursor(6, 28*12);
+        writeString80(buf);
+        prev_status = g_status;
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -374,21 +448,28 @@ void restart_pio_sm(PIO pio, uint sm, uint offset)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// g_rx_byte_count increments for each byte received from the pio spi state  machine
+// it is reset to 0 on each successfully decoded request.
+// if ig gets too big (say over 100000) we will assume that there is a problem
+// with the transfers and reset the pio spi state machine
 void monitor_system(void)
 {
-    if (g_rx_count < 100000) // then we are not synchronized to each byte transfer
+    if (g_rx_byte_count < 100000)
     {
         return;
     }
 
+    // if here assume we are not synchronized to each byte transfer
     restart_pio_sm(spi_pio, spi_pio_sm, spi_pio_offset);
-    g_rx_count = 0;
+    g_rx_byte_count = 0;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 int main()
 {
     stdio_init_all();
+
+   	memset(g_byDisplayBuffer, 0, sizeof(g_byDisplayBuffer));
 
     InitGPIO();
     InitVars();
@@ -404,12 +485,15 @@ int main()
 
     while (true)
     {
-        if (g_nRequestSize)
+        if (g_nRequestSize && (g_nRequestBuffer >= 0))
         {
-            g_byRequestBuffer[g_nRequestSize] = 0;
-            ProcessRequest(g_byRequestBuffer, g_nRequestSize);
+            int index = g_nRequestBuffer;
+            int size  = g_nRequestSize;
+            g_nRequestBuffer = -1;
             g_nRequestSize = 0;
-            g_rx_count = 0;
+            memcpy(g_byRequestBuffer, g_bySpiBuffer[index], size);
+            g_byRequestBuffer[index] = 0;
+            ProcessRequest(g_byRequestBuffer, size);
         }
 
         ShowStats();

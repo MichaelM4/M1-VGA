@@ -30,8 +30,9 @@ typedef unsigned long      	dword;
 #define DAT0_MISO     4
 #define DAT3_CS       5
 
-#define LED_PIN       6
 #define SYNC_PIN      7
+
+#define LED_PIN       9
 
 #define PS2_CLK       14
 #define PS2_DATA      15
