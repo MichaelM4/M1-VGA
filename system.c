@@ -85,6 +85,8 @@ char* GetWord(char* psz, char* dest, int max_len)
 
     psz = SkipBlanks(psz);
 
+	--max_len; // make room for null termination
+
     while ((*psz != ' ') && (*psz != 0) && (len < max_len))
     {
         *dest = *psz;
@@ -93,6 +95,8 @@ char* GetWord(char* psz, char* dest, int max_len)
         ++len;
     }
 
+	*dest = 0;
+
     return psz;
 }
 
@@ -100,6 +104,8 @@ char* GetWord(char* psz, char* dest, int max_len)
 char* CopyLabelName(char* pszSrc, char* pszDst, int nMaxLen)
 {
 	int i = 0;
+	
+	--nMaxLen; // make room for null termination
 	
 	while ((i < nMaxLen) && (*pszSrc != '=') && (*pszSrc != 0))
 	{
@@ -226,6 +232,8 @@ void strcat_s(char* pszDst, int nDstSize, char* pszSrc)
 
 	pszDst += nLen;
 	
+	--nDstSize; // make room for null termination
+
 	while ((nLen < nDstSize) && (*pszSrc != 0))
 	{
 		*pszDst = *pszSrc;
@@ -241,6 +249,8 @@ void strcat_s(char* pszDst, int nDstSize, char* pszSrc)
 void strcpy_s(char* pszDst, int nDstSize, char* pszSrc)
 {
 	int nLen = 0;
+
+	--nDstSize; // make room for null termination
 
 	while ((nLen < nDstSize) && (*pszSrc != 0))
 	{
