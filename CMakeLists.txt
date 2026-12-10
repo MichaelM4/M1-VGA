@@ -32,14 +32,13 @@ project(M1VGA C CXX ASM)
 
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
-set(PICO_DEOPTIMIZED_DEBUG 1)
+# set(PICO_DEOPTIMIZED_DEBUG 1)
 
 # Add executable. Default name is the project name, version 0.1
 
 add_executable(M1VGA
     main.c
     system.c
-    crc.c
     vga16_graphics.c
     font_rom_80.c
 )
