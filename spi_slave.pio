@@ -1,37 +1,97 @@
-.program spi_slave
-
-; Pin assignments:
-;   GPIO 2: SCK (Clock input from master)
-;   GPIO 3: RX  (MOSI - data received from master, mapped as in_base)
-;   GPIO 4: TX  (MISO - data transmitted to master, mapped as out_base)
-;   GPIO 6: CS  (Chip Select input, active low, mapped as jmp_pin)
+; =============================================================================
+; State Machine 0: SPI Mode 0 Slave RX (1 byte per CS low pulse)
+;   in_base  = SPI_PIN_SCK (GPIO 2) -> bit 0 = SCK (GPIO 2), bit 1 = RX (GPIO 3)
+;   jmp_pin  = SPI_PIN_CS  (GPIO 6)
+;   OUT shift = right (shift_right = true), autopull = OFF (used as scratch!)
+;   IN shift  = left  (shift_right = false), autopush = OFF
+; =============================================================================
+.program spi_slave_rx
 
 .wrap_target
-start:
+start_rx:
+    mov isr, null           ; Discard any partial bits from an aborted transfer
     set x, 7                ; Loop counter for 8 bits (7 down to 0)
-    set y, 0                ; Default TX byte (0x00) if TX FIFO is empty
 
-wait_cs_low:
-    jmp pin, wait_cs_low    ; Wait while CS (GPIO 6) is high
+wait_cs_low_rx:
+    jmp pin, wait_cs_low_rx ; Wait while CS (GPIO 6) is high
 
-    pull noblock            ; Pull TX byte into OSR (copies Y=0 if FIFO empty)
-    out pins, 1             ; Drive MSB onto TX (GPIO 4) before first rising clock edge
+bitloop_rx:
+wait_sck_high_rx:
+    jmp pin, start_rx       ; If CS goes high mid-byte, abort immediately
+    mov osr, pins           ; Read GPIOs rotated so bit 0 = SCK, bit 1 = RX
+    out y, 1                ; Shift bit 0 (SCK) into Y
+    jmp !y, wait_sck_high_rx; Loop until SCK == 1
 
-bitloop:
-    wait 1 gpio 2           ; Wait for SCK (GPIO 2) rising edge
-    in pins, 1              ; Sample RX (GPIO 3) into ISR
-    wait 0 gpio 2           ; Wait for SCK (GPIO 2) falling edge
-    out pins, 1             ; Shift next TX bit onto TX (GPIO 4)
-    jmp x-- bitloop         ; Repeat for all 8 bits
+    ; SCK just rose: bit 1 of pins (RX) is now at bit 0 of OSR!
+    out y, 1                ; Shift RX bit into Y
+    in y, 1                 ; Shift RX bit into ISR (MSB first)
+
+wait_sck_low_rx:
+    jmp pin, start_rx       ; If CS goes high mid-byte, abort immediately
+    mov osr, pins           ; Read GPIOs rotated so bit 0 = SCK
+    out y, 1                ; Shift bit 0 (SCK) into Y
+    jmp y--, wait_sck_low_rx; Loop while SCK == 1 (until SCK falls to 0)
+
+    jmp x-- bitloop_rx      ; Repeat for all 8 bits
 
     push noblock            ; Push completed 8-bit RX byte into RX FIFO
 
-wait_cs_high:
-    jmp pin, start          ; Wait until CS (GPIO 6) returns high
-    jmp wait_cs_high
+wait_cs_high_rx:
+    jmp pin, start_rx       ; Wait for CS to return high before next byte
+    jmp wait_cs_high_rx
+.wrap
+
+
+; =============================================================================
+; State Machine 1: SPI Mode 0 Slave TX + Tri-State (1 byte per CS low pulse)
+;   in_base  = SPI_PIN_SCK (GPIO 2) -> bit 0 = SCK (GPIO 2)
+;   out_base = SPI_PIN_TX  (GPIO 4)
+;   set_base = SPI_PIN_TX  (GPIO 4)
+;   jmp_pin  = SPI_PIN_CS  (GPIO 6)
+;   OUT shift = left  (shift_right = false), autopull = OFF
+;   IN shift  = left  (shift_right = false), autopush = OFF (used as scratch!)
+; =============================================================================
+.program spi_slave_tx
+
+.wrap_target
+start_tx:
+    set pindirs, 0          ; Tri-state TX (GPIO 4) while CS is high
+    set x, 7                ; Loop counter for 8 bits (7 down to 0)
+    set y, 0                ; Default TX byte (0x00) if TX FIFO is empty
+
+wait_cs_low_tx:
+    jmp pin, wait_cs_low_tx ; Wait while CS (GPIO 6) is high
+
+    set pindirs, 1          ; Drive TX (GPIO 4) as output
+    pull noblock            ; Pull TX byte into OSR (copies Y=0 if FIFO empty)
+    out pins, 1             ; Put MSB onto TX (GPIO 4) before first rising edge
+
+bitloop_tx:
+wait_sck_high_tx:
+    jmp pin, start_tx       ; Abort & tri-state TX immediately if CS goes high
+    mov isr, null           ; Clear scratch ISR
+    in pins, 1              ; Sample ONLY 1 bit (SCK, GPIO 2) into ISR!
+    mov y, isr              ; Move isolated SCK bit (0 or 1) into Y
+    jmp !y, wait_sck_high_tx; Loop until SCK == 1
+
+wait_sck_low_tx:
+    jmp pin, start_tx       ; Abort & tri-state TX immediately if CS goes high
+    mov isr, null           ; Clear scratch ISR
+    in pins, 1              ; Sample ONLY 1 bit (SCK, GPIO 2) into ISR!
+    mov y, isr              ; Move isolated SCK bit (0 or 1) into Y
+    jmp y--, wait_sck_low_tx; Loop while SCK == 1 (until SCK falls to 0)
+
+    out pins, 1             ; Shift next TX bit onto TX (GPIO 4) on falling edge
+    jmp x-- bitloop_tx      ; Repeat for all 8 bits
+
+wait_cs_high_tx:
+    jmp pin, start_tx       ; Wait until CS returns high, then tri-state TX
+    jmp wait_cs_high_tx
 .wrap
 
 % c-sdk {
+
+#include <stdio.h>
 #include "pico/stdlib.h"
 #include "hardware/pio.h"
 #include "hardware/gpio.h"
@@ -39,40 +99,74 @@ wait_cs_high:
 
 #define SPI_PIN_SCK  2
 #define SPI_PIN_RX   3  // MOSI (Slave Receive)
-#define SPI_PIN_TX   4  // MISO (Slave Transmit)
+#define SPI_PIN_TX   4  // MISO (Slave Transmit - tri-stated when CS is high)
 #define SPI_PIN_CS   6
 
-void spi_slave_init(PIO pio, uint sm, uint offset) {
-    pio_sm_config c = spi_slave_program_get_default_config(offset);
+static PIO spi_slave_pio;
+static uint spi_slave_rx_sm;
+static uint spi_slave_tx_sm;
+static uint spi_slave_rx_offset;
+static uint spi_slave_tx_offset;
 
-    // Map PIO pin groups
-    sm_config_set_in_pins(&c, SPI_PIN_RX);         // IN base  = GPIO 3 (RX)
-    sm_config_set_out_pins(&c, SPI_PIN_TX, 1);     // OUT base = GPIO 4 (TX)
-    sm_config_set_jmp_pin(&c, SPI_PIN_CS);         // JMP pin  = GPIO 6 (CS)
+void spi_slave_init(PIO pio) {
+    spi_slave_pio = pio;
 
-    // MSB-first shifting (shift_right = false), manual push/pull
-    sm_config_set_in_shift(&c, false, false, 8);
-    sm_config_set_out_shift(&c, false, false, 8);
+    // Claim two state machines and load both PIO programs
+    spi_slave_rx_sm = pio_claim_unused_sm(pio, true);
+    spi_slave_tx_sm = pio_claim_unused_sm(pio, true);
+    spi_slave_rx_offset = pio_add_program(pio, &spi_slave_rx_program);
+    spi_slave_tx_offset = pio_add_program(pio, &spi_slave_tx_program);
 
-    // Run at full system clock (125 MHz default)
-    sm_config_set_clkdiv(&c, 1.0f);
-
-    // Hand GPIO control over to PIO
+    // Initialize shared GPIOs once
     pio_gpio_init(pio, SPI_PIN_SCK);
     pio_gpio_init(pio, SPI_PIN_RX);
     pio_gpio_init(pio, SPI_PIN_TX);
     pio_gpio_init(pio, SPI_PIN_CS);
 
-    // Keep CS high when idle/floating
     gpio_pull_up(SPI_PIN_CS);
+    gpio_disable_pulls(SPI_PIN_TX);
 
-    // Configure pin directions: SCK, RX, CS = inputs (false); TX = output (true)
-    pio_sm_set_consecutive_pindirs(pio, sm, SPI_PIN_SCK, 1, false);
-    pio_sm_set_consecutive_pindirs(pio, sm, SPI_PIN_RX,  1, false);
-    pio_sm_set_consecutive_pindirs(pio, sm, SPI_PIN_CS,  1, false);
-    pio_sm_set_consecutive_pindirs(pio, sm, SPI_PIN_TX,  1, true);
+    // --- Configure RX State Machine ---
+    pio_sm_config c_rx = spi_slave_rx_program_get_default_config(spi_slave_rx_offset);
+    sm_config_set_in_pins(&c_rx, SPI_PIN_SCK);          // bit 0 = SCK (2), bit 1 = RX (3)
+    sm_config_set_jmp_pin(&c_rx, SPI_PIN_CS);           // CS (6)
+    sm_config_set_in_shift(&c_rx, false, false, 8);     // Shift left (MSB first), manual push
+    sm_config_set_out_shift(&c_rx, true, false, 32);    // Shift right (used as scratch for pins!)
+    sm_config_set_clkdiv(&c_rx, 1.0f);
 
-    pio_sm_init(pio, sm, offset, &c);
-    pio_sm_set_enabled(pio, sm, true);
+    pio_sm_set_consecutive_pindirs(pio, spi_slave_rx_sm, SPI_PIN_SCK, 2, false); // SCK, RX inputs
+    pio_sm_set_consecutive_pindirs(pio, spi_slave_rx_sm, SPI_PIN_CS,  1, false); // CS input
+    pio_sm_init(pio, spi_slave_rx_sm, spi_slave_rx_offset, &c_rx);
+
+    // --- Configure TX State Machine ---
+    pio_sm_config c_tx = spi_slave_tx_program_get_default_config(spi_slave_tx_offset);
+    sm_config_set_in_pins(&c_tx, SPI_PIN_SCK);          // bit 0 = SCK (2)
+    sm_config_set_out_pins(&c_tx, SPI_PIN_TX, 1);       // TX data (4)
+    sm_config_set_set_pins(&c_tx, SPI_PIN_TX, 1);       // TX tri-state (4)
+    sm_config_set_jmp_pin(&c_tx, SPI_PIN_CS);           // CS (6)
+    sm_config_set_in_shift(&c_tx, false, false, 8);     // Shift left (scratch for SCK)
+    sm_config_set_out_shift(&c_tx, false, false, 8);    // Shift left (MSB first), manual pull
+    sm_config_set_clkdiv(&c_tx, 1.0f);
+
+    pio_sm_set_consecutive_pindirs(pio, spi_slave_tx_sm, SPI_PIN_SCK, 1, false); // SCK input
+    pio_sm_set_consecutive_pindirs(pio, spi_slave_tx_sm, SPI_PIN_TX,  1, false); // TX starts Hi-Z
+    pio_sm_set_consecutive_pindirs(pio, spi_slave_tx_sm, SPI_PIN_CS,  1, false); // CS input
+    pio_sm_init(pio, spi_slave_tx_sm, spi_slave_tx_offset, &c_tx);
+
+    // Start both state machines simultaneously
+    pio_enable_sm_mask_in_sync(pio, (1u << spi_slave_rx_sm) | (1u << spi_slave_tx_sm));
 }
+
+static inline void spi_slave_write_byte(uint8_t tx_byte) {
+    pio_sm_put(spi_slave_pio, spi_slave_tx_sm, (uint32_t)tx_byte << 24);
+}
+
+static inline bool spi_slave_read_byte(uint8_t *rx_byte) {
+    if (pio_sm_is_rx_fifo_empty(spi_slave_pio, spi_slave_rx_sm)) {
+        return false;
+    }
+    *rx_byte = (uint8_t)(pio_sm_get(spi_slave_pio, spi_slave_rx_sm) & 0xFF);
+    return true;
+}
+
 %}

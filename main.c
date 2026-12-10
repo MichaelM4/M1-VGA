@@ -33,10 +33,6 @@ uint8_t g_byBinaryBuffer[SPI_BUFFER_SIZE/2];
 
 #include "spi_slave.pio.h"
 
-PIO  spi_pio = pio1;
-uint spi_pio_sm;
-uint spi_pio_offset;
-
 volatile uint    g_rx_byte_count = 0;
 volatile uint    g_errors = 0;
 volatile uint8_t g_status = 0;
@@ -145,8 +141,7 @@ void __not_in_flash_func(ServiceSPI)(void)
 
     while (1)
     {
-        while (pio_sm_is_rx_fifo_empty(spi_pio, spi_pio_sm));
-        rx_byte = (uint8_t)pio_sm_get(spi_pio, spi_pio_sm);
+        while (!spi_slave_read_byte(&rx_byte));
 
         if (g_nRequestIndex != g_nActiveSpiBuffer)
         {
@@ -413,9 +408,7 @@ void InitSpiPio(void)
     busy_wait_us(1000);
     
     // 3. Load and initialize PIO SPI slave (keep SM disabled until IRQ & FIFO are ready)
-    spi_pio_sm     = pio_claim_unused_sm(spi_pio, true);
-    spi_pio_offset = pio_add_program(spi_pio, &spi_slave_program);
-    spi_slave_init(spi_pio, spi_pio_sm, spi_pio_offset);
+    spi_slave_init(pio1);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -485,7 +478,29 @@ void monitor_system(void)
     }
 
     // if here assume we are not synchronized to each byte transfer
-    restart_pio_sm(spi_pio, spi_pio_sm, spi_pio_offset);
+    uint32_t sm_mask = (1u << spi_slave_rx_sm) | (1u << spi_slave_tx_sm);
+
+    // 1. Pause both state machines simultaneously
+    pio_set_sm_mask_enabled(spi_slave_pio, sm_mask, false);
+
+    // 2. Immediately force TX (GPIO 4) back to tri-state (input) so it doesn't hold the bus
+    pio_sm_set_consecutive_pindirs(spi_slave_pio, spi_slave_tx_sm, SPI_PIN_TX, 1, false);
+
+    // 3. Clear stale data from both TX and RX FIFOs
+    pio_sm_clear_fifos(spi_slave_pio, spi_slave_rx_sm);
+    pio_sm_clear_fifos(spi_slave_pio, spi_slave_tx_sm);
+
+    // 4. Reset internal shift counters, OSR/ISR, and clock dividers
+    pio_sm_restart(spi_slave_pio, spi_slave_rx_sm);
+    pio_sm_restart(spi_slave_pio, spi_slave_tx_sm);
+
+    // 5. Point both Program Counters back to the start of their respective programs
+    pio_sm_exec(spi_slave_pio, spi_slave_rx_sm, pio_encode_jmp(spi_slave_rx_offset));
+    pio_sm_exec(spi_slave_pio, spi_slave_tx_sm, pio_encode_jmp(spi_slave_tx_offset));
+
+    // 6. Restart both state machines on the exact same clock cycle
+    pio_enable_sm_mask_in_sync(spi_slave_pio, sm_mask);
+
     g_rx_byte_count = 0;
 }
 
