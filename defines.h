@@ -2,23 +2,11 @@
 #ifndef _H_DEFINES_
 #define _H_DEFINES_
 
-#pragma GCC optimize ("O0")
+// #pragma GCC optimize ("O0")
 // #pragma GCC optimize ("O3")
 
 #include <stdio.h>
-
-typedef signed char        	int8_t;
-typedef unsigned char		uint8_t;
-typedef short              	int16_t;
-typedef unsigned short     	uint16_t;
-typedef long               	int32_t;
-typedef unsigned long      	uint32_t;
-typedef long long          	int64_t;
-typedef unsigned long long 	uint64_t;
-
-typedef unsigned char		byte;
-typedef unsigned short     	word;
-typedef unsigned long      	dword;
+#include <stdint.h>
 
 #define SizeOfArray(x) (sizeof(x) / sizeof(x[0]))
 
@@ -97,11 +85,6 @@ typedef struct {
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // global variables
-
-//-----------------------------------------------------------------------------
-// counter for real time clock (RTC).
-
-extern volatile uint8_t sd_byCardInialized;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
