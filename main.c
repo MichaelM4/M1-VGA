@@ -121,6 +121,7 @@ void InitGPIO(void)
 
 	gpio_init(DAT3_CS);
 	gpio_set_dir(DAT3_CS, GPIO_IN);
+    gpio_set_pulls(DAT3_CS, true, false);
 
     gpio_init(LED_PIN);
     gpio_set_dir(LED_PIN, GPIO_OUT);
