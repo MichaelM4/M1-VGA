@@ -20,15 +20,14 @@ uint8_t text_color = 15;
 #define NUM_ROWS 16
 #define NUM_COLS 64
 
-#define NUM_SPI_BUFFERS 2
+#define NUM_SPI_BUFFERS 4
 #define SPI_BUFFER_SIZE 256
 
 uint8_t g_bySpiBuffer[NUM_SPI_BUFFERS][SPI_BUFFER_SIZE];
 int g_nActiveSpiBuffer = 0;
 
-uint8_t g_byRequestBuffer[SPI_BUFFER_SIZE];
-volatile int g_nRequestSize   = 0;
-volatile int g_nRequestBuffer = -1;
+uint8_t g_byRequestBuffer[SPI_BUFFER_SIZE+1];
+volatile int g_nRequestIndex = -1;
 
 uint8_t g_byBinaryBuffer[SPI_BUFFER_SIZE/2];
 
@@ -148,47 +147,57 @@ void __not_in_flash_func(ServiceSPI)(void)
         while (pio_sm_is_rx_fifo_empty(spi_pio, spi_pio_sm));
         rx_byte = (uint8_t)pio_sm_get(spi_pio, spi_pio_sm);
 
-        ++g_rx_byte_count;
-
-        switch (rx_byte)
+        if (g_nRequestIndex != g_nActiveSpiBuffer)
         {
-            case ':':
-                sop = true;
-                eop = false;
-                rx_index = 0;
-                g_bySpiBuffer[g_nActiveSpiBuffer][rx_index] = rx_byte;
-                ++rx_index;
-                break;
+            ++g_rx_byte_count;
 
-            case '\n':
-                break;
-
-            case '\r':
-                if (sop)
-                {
-                    eop = true;
-                }
-
-                break;
-
-            default:
-                if (rx_index < sizeof(g_bySpiBuffer[0]))
-                {
+            switch (rx_byte)
+            {
+                case ':':
+                    sop = true;
+                    eop = false;
+                    rx_index = 0;
                     g_bySpiBuffer[g_nActiveSpiBuffer][rx_index] = rx_byte;
                     ++rx_index;
-                }
+                    break;
 
-                break;
+                case '\n':
+                    break;
+
+                case '\r':
+                    if (sop)
+                    {
+                        eop = true;
+                    }
+
+                    break;
+
+                default:
+                    if (rx_index < (sizeof(g_bySpiBuffer[0])-1))
+                    {
+                        g_bySpiBuffer[g_nActiveSpiBuffer][rx_index] = rx_byte;
+                        ++rx_index;
+                    }
+
+                    break;
+            }
         }
-
+        else
+        {
+            sop = false;
+            eop = false;
+            rx_index = 0;
+        }
+    
         if (sop && eop && rx_index) // received a complete frame
         {
             // double buffer rx data and process in forground and not here
             // memcpy(g_byRequestBuffer, g_bySpiBuffer, rx_index);
-            g_nRequestBuffer = g_nActiveSpiBuffer;
-            g_nRequestSize   = rx_index;
+            g_bySpiBuffer[g_nActiveSpiBuffer][rx_index] = 0;
+            g_nRequestIndex = g_nActiveSpiBuffer;
             sop = false;
             eop = false;
+            rx_index = 0;
 
             ++g_nActiveSpiBuffer;
 
@@ -234,9 +243,14 @@ uint8_t DecodeHexByte(uint8_t* psz)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-void ProcessDisplayLineRequest(uint8_t* pby)
+void ProcessDisplayLineRequest(uint8_t* pby, int decode_size)
 {
     uint x, y, n;
+
+    if (decode_size < 4)
+    {
+        return;
+    }
 
     x = *pby;
     ++pby;
@@ -250,6 +264,11 @@ void ProcessDisplayLineRequest(uint8_t* pby)
 
     n = *pby;
     ++pby;
+
+    if ((n >= (decode_size-3)) || (n >= sizeof(g_byDisplayBuffer[0])))
+    {
+        return;
+    }
 
     *(pby+n) = 0;
 
@@ -265,19 +284,8 @@ void ProcessDisplayLineRequest(uint8_t* pby)
 
     setTextSize(1);
     setTextColorBig(text_color, BLACK);
-
-    int font = 1;
-
-    if (font == 1)
-    {
-        setCursor(x * 6, y * 12);
-        writeString80(pby);
-    }
-    else
-    {
-        setCursor(x * 8, y * 15);
-        writeStringBig(pby);
-    }
+    setCursor(x * 6, y * 12);
+    writeString80(pby);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -296,11 +304,12 @@ void ProcessStatusRequest(uint8_t* pby)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-int DecodeRequest(uint8_t* pszSrc, int nSrcLen, uint8_t* pbyDest, int nDestSize)
+int DecodeRequest(uint8_t* pszSrc, uint8_t* pbyDest, int nDestSize)
 {
     uint8_t cs = 0;
     uint8_t by;
     int     nDecodeSize = 0;
+    int     nSrcLen = strlen(pszSrc);
 
     nSrcLen -= 2; // don't include the checksum
 
@@ -342,7 +351,7 @@ int DecodeRequest(uint8_t* pszSrc, int nSrcLen, uint8_t* pbyDest, int nDestSize)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-void ProcessRequest(uint8_t* psz, int len)
+void ProcessRequest(uint8_t* psz)
 {
     if (*psz != ':')
     {
@@ -350,12 +359,27 @@ void ProcessRequest(uint8_t* psz, int len)
     }
 
     ++psz;
-    --len;
 
-    int size = DecodeRequest(psz, len, g_byBinaryBuffer, sizeof(g_byBinaryBuffer));
+    int size = DecodeRequest(psz, g_byBinaryBuffer, sizeof(g_byBinaryBuffer));
 
     if (size < 0)
     {
+        int len = strlen(psz);
+        uint8_t c = *(psz+64);
+
+        fillRect(0, 30*12, 639, 32*12, BLACK);
+
+        *(psz+64) = 0;
+        setCursor(6, 30*12);
+        writeString80(psz);
+
+        if (len > 64)
+        {
+            *(psz+64)  = c;
+            setCursor(6, 31*12);
+            writeString80(psz+64);
+        }
+
         ++g_errors;
         return;
     }
@@ -365,7 +389,7 @@ void ProcessRequest(uint8_t* psz, int len)
     switch (g_byBinaryBuffer[0])
     {
         case 1:
-            ProcessDisplayLineRequest(g_byBinaryBuffer+1);
+            ProcessDisplayLineRequest(g_byBinaryBuffer+1, size);
             break;
 
         case 2:
@@ -403,7 +427,7 @@ void ShowStats(void)
 
     if ((g_rx_byte_count - prev_rx_count) > 10000)
     {
-        sprintf(buf, "RX bytes: %-8ld", g_rx_byte_count);
+        sprintf(buf, "RX bytes: %-8u", g_rx_byte_count);
         prev_rx_count = g_rx_byte_count;
 
         setCursor(6, 26*12);
@@ -412,7 +436,7 @@ void ShowStats(void)
     
     if (g_errors != prev_errors)
     {
-        sprintf(buf, "Decode errors: %-8ld", g_errors);
+        sprintf(buf, "Decode errors: %-8u", g_errors);
         prev_errors = g_errors;
 
         setCursor(6, 27*12);
@@ -485,15 +509,14 @@ int main()
 
     while (true)
     {
-        if (g_nRequestSize && (g_nRequestBuffer >= 0))
+        if (g_nRequestIndex >= 0)
         {
-            int index = g_nRequestBuffer;
-            int size  = g_nRequestSize;
-            g_nRequestBuffer = -1;
-            g_nRequestSize = 0;
-            memcpy(g_byRequestBuffer, g_bySpiBuffer[index], size);
-            g_byRequestBuffer[index] = 0;
-            ProcessRequest(g_byRequestBuffer, size);
+            int index = g_nRequestIndex;
+            g_nRequestIndex = -1;
+            strcpy_s(g_byRequestBuffer, sizeof(g_byRequestBuffer)-1, g_bySpiBuffer[index]);
+            g_byRequestBuffer[sizeof(g_byRequestBuffer)-1] = 0;
+            ProcessRequest(g_byRequestBuffer);
+            memset(g_byRequestBuffer, 0, sizeof(g_byRequestBuffer));
         }
 
         ShowStats();
